@@ -75,35 +75,41 @@ jobs:
               video_url = ""
               headers = {"User-Agent": "Mozilla/5.0"}
 
-              # 1. Subida principal a tmpfiles.org (link directo /dl/ al MP4)
+              # 1. Subida principal a litterbox.catbox.moe (link directo .mp4 sin redirecciones)
               try:
                   with open("reel.mp4", "rb") as f:
                       up = requests.post(
-                          "https://tmpfiles.org/api/v1/upload",
-                          files={"file": ("reel.mp4", f, "video/mp4")},
-                          headers=headers,
-                          timeout=45,
-                      )
-                  up.raise_for_status()
-                  raw_url = up.json()["data"]["url"]
-                  video_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
-              except Exception as e:
-                  print("tmpfiles error:", e)
-
-              # 2. Respaldo con catbox.moe si falla tmpfiles
-              if not video_url:
-                  with open("reel.mp4", "rb") as f:
-                      up2 = requests.post(
-                          "https://catbox.moe/user/api.php",
-                          data={"reqtype": "fileupload"},
+                          "https://litterbox.catbox.moe/resources/internals/api.php",
+                          data={"reqtype": "fileupload", "time": "24h"},
                           files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
                           headers=headers,
                           timeout=45,
                       )
-                  up2.raise_for_status()
-                  video_url = up2.text.strip()
+                  up.raise_for_status()
+                  video_url = up.text.strip()
+              except Exception as e:
+                  print("litterbox error:", e)
+
+              # 2. Respaldo con tmpfiles.org si falla litterbox
+              if not video_url:
+                  try:
+                      with open("reel.mp4", "rb") as f:
+                          up2 = requests.post(
+                              "https://tmpfiles.org/api/v1/upload",
+                              files={"file": ("reel.mp4", f, "video/mp4")},
+                              headers=headers,
+                              timeout=45,
+                          )
+                      up2.raise_for_status()
+                      raw_url = up2.json()["data"]["url"]
+                      video_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+                  except Exception as e:
+                      print("tmpfiles error:", e)
 
               print("Video URL:", video_url)
+
+              if not video_url:
+                  raise RuntimeError("No se pudo subir reel.mp4 a ningun servidor.")
 
               res = requests.post(webhook, json={
                   "site": "datosmatrimonios.cl",
