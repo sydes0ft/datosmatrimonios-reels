@@ -30,6 +30,6 @@ jobs:
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           REEL_API_TOKEN: ${{ secrets.REEL_API_TOKEN }}
-          MAKE_REEL_WEBHOOK_URL: ${{ secrets.MAKE_REEL_WEBHOOK_UR }}
+          MAKE_REEL_WEBHOOK_URL: ${{ secrets.MAKE_REEL_WEBHOOK_URL }}
           REEL_MODE: ${{ github.event.inputs.modo }}
         run: python generar_reel.py
