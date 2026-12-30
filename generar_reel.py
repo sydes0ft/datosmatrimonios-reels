@@ -4,7 +4,7 @@ import subprocess
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
-SITE_URL = os.environ.get("SITE_URL", "https://datosmatrimonios.cl").rstrip("/")
+SITE_URL = "https://datosmatrimonios.cl"
 REEL_API_TOKEN = os.environ["REEL_API_TOKEN"]
 MAKE_REEL_WEBHOOK_URL = os.environ.get("MAKE_REEL_WEBHOOK_URL", "").strip()
 REEL_MODE = os.environ.get("REEL_MODE", "planner").strip() or "planner"
