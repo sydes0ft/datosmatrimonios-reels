@@ -1,86 +1,35 @@
-name: Generar Reel Datos Matrimonios
+if webhook:
+              video_url = ""
+              headers = {"User-Agent": "Mozilla/5.0"}
 
-on:
-  workflow_dispatch:
-    inputs:
-      modo:
-        description: 'Origen del Reel (alternate, planner, blog, commerce)'
-        required: false
-        default: 'planner'
-      webhook_url:
-        description: 'URL del Custom Webhook de Make.com'
-        required: true
-      handle:
-        description: 'Marca al pie'
-        required: false
-        default: '@datosmatrimonios.cl'
+              # 1. Subida principal a tmpfiles.org (link directo /dl/ al MP4)
+              try:
+                  with open("reel.mp4", "rb") as f:
+                      up = requests.post(
+                          "https://tmpfiles.org/api/v1/upload",
+                          files={"file": ("reel.mp4", f, "video/mp4")},
+                          headers=headers,
+                          timeout=45,
+                      )
+                  up.raise_for_status()
+                  raw_url = up.json()["data"]["url"]
+                  video_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+              except Exception as e:
+                  print("tmpfiles error:", e)
 
-jobs:
-  build_and_send_reel:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
+              # 2. Respaldo con catbox.moe si falla tmpfiles
+              if not video_url:
+                  with open("reel.mp4", "rb") as f:
+                      up2 = requests.post(
+                          "https://catbox.moe/user/api.php",
+                          data={"reqtype": "fileupload"},
+                          files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
+                          headers=headers,
+                          timeout=45,
+                      )
+                  up2.raise_for_status()
+                  video_url = up2.text.strip()
 
-      - name: Instalar FFmpeg y dependencias Python
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
-          pip install pillow requests
-
-      - name: Generar video vertical 1080x1920, subir MP4 y enviar a Make.com
-        env:
-          REEL_MODE: ${{ github.event.inputs.modo }}
-          MAKE_WEBHOOK: ${{ github.event.inputs.webhook_url }}
-          HANDLE: ${{ github.event.inputs.handle }}
-        run: |
-          python3 - <<'PYEOF'
-          import os, subprocess, requests
-          from PIL import Image, ImageDraw, ImageFont
-
-          mode = os.environ.get("REEL_MODE", "planner")
-          handle = os.environ.get("HANDLE", "@datosmatrimonios.cl")
-          webhook = os.environ.get("MAKE_WEBHOOK", "").strip()
-
-          texts = {
-              "planner": ("Organiza tu matrimonio sin estrés", "Checklist • Presupuesto • Invitados • Timeline", "Empieza gratis en datosmatrimonios.cl"),
-              "blog": ("3 errores al planificar tu boda", "Guías reales para parejas en Chile", "Lee más en datosmatrimonios.cl/blog"),
-              "commerce": ("Encuentra proveedores para tu boda", "Fotografía, banquetería, locales y más", "Explora en datosmatrimonios.cl"),
-          }
-          title, sub, cta = texts.get(mode, texts["planner"])
-
-          w, h = 1080, 1920
-          img = Image.new("RGB", (w, h), (11, 61, 110))
-          draw = ImageDraw.Draw(img)
-          font_b = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
-          font_m = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 44)
-          font_s = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 36)
-
-          draw.rectangle([70, 260, w - 70, h - 260], outline=(200, 138, 101), width=4)
-          draw.text((120, 620), title[:34], fill=(255, 255, 255), font=font_b)
-          draw.text((120, 820), sub, fill=(226, 232, 240), font=font_m)
-          draw.rectangle([120, 1020, w - 120, 1130], fill=(13, 110, 253))
-          draw.text((160, 1052), cta, fill=(255, 255, 255), font=font_s)
-          draw.text((340, 1520), handle, fill=(255, 255, 255), font=font_s)
-          img.save("frame.png")
-
-          subprocess.run([
-              "ffmpeg", "-y", "-loop", "1", "-i", "frame.png",
-              "-t", "8", "-pix_fmt", "yuv420p", "-vf", "scale=1080:1920",
-              "-movflags", "+faststart",
-              "reel.mp4"
-          ], check=True)
-
-          if webhook:
-              with open("reel.mp4", "rb") as f:
-                  up = requests.post(
-                      "https://catbox.moe/user/api.php",
-                      data={"reqtype": "fileupload"},
-                      files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
-                      timeout=60,
-                  )
-              up.raise_for_status()
-              video_url = up.text.strip()
               print("Video URL:", video_url)
 
               res = requests.post(webhook, json={
@@ -92,4 +41,3 @@ jobs:
                   "video_url": video_url,
               }, timeout=20)
               print("Make status:", res.status_code, res.text[:200])
-          PYEOF
