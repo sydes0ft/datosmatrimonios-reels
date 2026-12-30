@@ -38,8 +38,8 @@ jobs:
           import os, subprocess, requests
           from PIL import Image, ImageDraw, ImageFont
 
-          mode = os.environ.get("REEL_MODE", "planner")
-          handle = os.environ.get("HANDLE", "@datosmatrimonios.cl")
+          mode = os.environ.get("REEL_MODE", "planner").strip() or "planner"
+          handle = os.environ.get("HANDLE", "@datosmatrimonios.cl").strip() or "@datosmatrimonios.cl"
           webhook = os.environ.get("MAKE_WEBHOOK", "").strip()
 
           texts = {
@@ -64,67 +64,75 @@ jobs:
           draw.text((340, 1520), handle, fill=(255, 255, 255), font=font_s)
           img.save("frame.png")
 
-          # Generar MP4 1080x1920 H.264 + pista de audio AAC en silencio
+          # Generar MP4 1080x1920 H.264 + audio AAC estéreo en silencio (compatible con IG Reels)
           subprocess.run([
               "ffmpeg", "-y",
               "-loop", "1", "-i", "frame.png",
               "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
               "-t", "8",
-              "-c:v", "libx264", "-pix_fmt", "yuv420p",
-              "-c:a", "aac", "-b:a", "128k",
+              "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
+              "-pix_fmt", "yuv420p", "-r", "30",
+              "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
               "-vf", "scale=1080:1920",
               "-shortest",
               "-movflags", "+faststart",
               "reel.mp4"
           ], check=True)
 
-          if webhook:
-              video_url = ""
-              headers = {"User-Agent": "Mozilla/5.0"}
+          if not webhook:
+              raise RuntimeError("Falta webhook_url.")
 
-              # 1. Subida principal a litterbox.catbox.moe (link directo .mp4 sin redirecciones)
+          headers = {"User-Agent": "Mozilla/5.0"}
+          video_url = ""
+
+          # 1. Subida principal: litterbox.catbox.moe (enlace directo .mp4 sin redirecciones)
+          try:
+              with open("reel.mp4", "rb") as f:
+                  up = requests.post(
+                      "https://litterbox.catbox.moe/resources/internals/api.php",
+                      data={"reqtype": "fileupload", "time": "24h"},
+                      files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
+                      headers=headers,
+                      timeout=45,
+                  )
+              if up.status_code == 200 and up.text.strip().startswith("https://"):
+                  video_url = up.text.strip()
+              else:
+                  print("litterbox respuesta invalida:", up.status_code, up.text[:120])
+          except Exception as e:
+              print("litterbox error:", e)
+
+          # 2. Respaldo: tmpfiles.org si falla litterbox
+          if not video_url:
               try:
                   with open("reel.mp4", "rb") as f:
-                      up = requests.post(
-                          "https://litterbox.catbox.moe/resources/internals/api.php",
-                          data={"reqtype": "fileupload", "time": "24h"},
-                          files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
+                      up2 = requests.post(
+                          "https://tmpfiles.org/api/v1/upload",
+                          files={"file": ("reel.mp4", f, "video/mp4")},
                           headers=headers,
                           timeout=45,
                       )
-                  up.raise_for_status()
-                  video_url = up.text.strip()
+                  up2.raise_for_status()
+                  raw_url = up2.json()["data"]["url"]
+                  video_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
               except Exception as e:
-                  print("litterbox error:", e)
+                  print("tmpfiles error:", e)
 
-              # 2. Respaldo con tmpfiles.org si falla litterbox
-              if not video_url:
-                  try:
-                      with open("reel.mp4", "rb") as f:
-                          up2 = requests.post(
-                              "https://tmpfiles.org/api/v1/upload",
-                              files={"file": ("reel.mp4", f, "video/mp4")},
-                              headers=headers,
-                              timeout=45,
-                          )
-                      up2.raise_for_status()
-                      raw_url = up2.json()["data"]["url"]
-                      video_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
-                  except Exception as e:
-                      print("tmpfiles error:", e)
+          if not video_url or not video_url.startswith("https://"):
+              raise RuntimeError("No se pudo obtener una URL valida para reel.mp4.")
 
-              print("Video URL:", video_url)
+          print("Video URL:", video_url)
 
-              if not video_url:
-                  raise RuntimeError("No se pudo subir reel.mp4 a ningun servidor.")
+          payload = {
+              "site": "datosmatrimonios.cl",
+              "media_type": "reel",
+              "mode": mode,
+              "title": title,
+              "caption": f"{title}\n\n{sub}\n👉 {cta}\n\n#MatrimoniosChile #BodasChile #DatosMatrimonios",
+              "video_url": video_url,
+          }
 
-              res = requests.post(webhook, json={
-                  "site": "datosmatrimonios.cl",
-                  "media_type": "reel",
-                  "mode": mode,
-                  "title": title,
-                  "caption": f"{title}\n\n{sub}\n👉 {cta}\n\n#MatrimoniosChile #BodasChile #DatosMatrimonios",
-                  "video_url": video_url,
-              }, timeout=20)
-              print("Make status:", res.status_code, res.text[:200])
+          res = requests.post(webhook, json=payload, timeout=25)
+          print("Make status:", res.status_code, res.text[:200])
+          res.raise_for_status()
           PYEOF
