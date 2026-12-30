@@ -28,7 +28,7 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-dejavu-core
           pip install pillow requests
 
-      - name: Generar video vertical 1080x1920 y enviar a Make.com
+      - name: Generar video vertical 1080x1920, subir MP4 y enviar a Make.com
         env:
           REEL_MODE: ${{ github.event.inputs.modo }}
           MAKE_WEBHOOK: ${{ github.event.inputs.webhook_url }}
@@ -67,15 +67,29 @@ jobs:
           subprocess.run([
               "ffmpeg", "-y", "-loop", "1", "-i", "frame.png",
               "-t", "8", "-pix_fmt", "yuv420p", "-vf", "scale=1080:1920",
+              "-movflags", "+faststart",
               "reel.mp4"
           ], check=True)
 
           if webhook:
-              requests.post(webhook, json={
+              with open("reel.mp4", "rb") as f:
+                  up = requests.post(
+                      "https://catbox.moe/user/api.php",
+                      data={"reqtype": "fileupload"},
+                      files={"fileToUpload": ("reel.mp4", f, "video/mp4")},
+                      timeout=60,
+                  )
+              up.raise_for_status()
+              video_url = up.text.strip()
+              print("Video URL:", video_url)
+
+              res = requests.post(webhook, json={
                   "site": "datosmatrimonios.cl",
                   "media_type": "reel",
                   "mode": mode,
                   "title": title,
-                  "caption": f"{title}\n\n{sub}\n👉 {cta}",
+                  "caption": f"{title}\n\n{sub}\n👉 {cta}\n\n#MatrimoniosChile #BodasChile #DatosMatrimonios",
+                  "video_url": video_url,
               }, timeout=20)
+              print("Make status:", res.status_code, res.text[:200])
           PYEOF
