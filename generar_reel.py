@@ -7,7 +7,6 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 SITE_URL = os.environ.get("SITE_URL", "https://datosmatrimonios.cl").rstrip("/")
 REEL_API_TOKEN = os.environ["REEL_API_TOKEN"]
-MAKE_REEL_WEBHOOK_URL = os.environ.get("MAKE_REEL_WEBHOOK_URL", "").strip()
 REEL_MODE = os.environ.get("REEL_MODE", "planner").strip() or "planner"
 HANDLE = os.environ.get("HANDLE", "@datosmatrimonios.cl").strip() or "@datosmatrimonios.cl"
 
@@ -16,6 +15,16 @@ OUT_DIR = "build_reel"
 os.makedirs(OUT_DIR, exist_ok=True)
 
 TERRACOTA = (200, 138, 101, 255)  # #C88A65
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+    "X-Reel-Token": REEL_API_TOKEN,
+}
 
 
 def load_font(size: int, serif: bool = False, bold: bool = True):
@@ -58,14 +67,24 @@ def fetch_content_from_site(mode: str) -> dict:
         r = requests.get(
             f"{SITE_URL}/api/reel-content",
             params={"mode": mode},
-            headers={"X-Reel-Token": REEL_API_TOKEN, "Accept": "application/json"},
+            headers=DEFAULT_HEADERS,
             timeout=25,
         )
         if r.ok:
-            data = r.json()
-            if isinstance(data, dict) and data.get("title"):
-                return {**fallback, **data}
-        print(f"Aviso: /api/reel-content respondió HTTP {r.status_code}, usando respaldo.")
+            try:
+                data = r.json()
+                if isinstance(data, dict) and data.get("title"):
+                    return {**fallback, **data}
+            except ValueError:
+                print(
+                    f"Aviso: /api/reel-content no devolvió JSON (HTTP {r.status_code}). "
+                    f"Inicio respuesta: {r.text[:250]!r}"
+                )
+        else:
+            print(
+                f"Aviso: /api/reel-content respondió HTTP {r.status_code}. "
+                f"Inicio respuesta: {r.text[:250]!r}"
+            )
     except Exception as e:
         print(f"Aviso: no se pudo consultar /api/reel-content ({e}), usando respaldo.")
 
@@ -76,7 +95,11 @@ def load_background_image(image_url: str) -> Image.Image:
     """Descarga la foto de fondo real y la recorta a 1080x1920 sin deformar."""
     if image_url:
         try:
-            r = requests.get(image_url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+            r = requests.get(
+                image_url,
+                timeout=25,
+                headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]},
+            )
             if r.ok:
                 img = Image.open(io.BytesIO(r.content)).convert("RGB")
                 return ImageOps.fit(img, (W, H), method=Image.Resampling.LANCZOS)
@@ -140,11 +163,9 @@ def draw_footer(draw, handle: str, cta: str, margin_x: int = 78):
 
 def draw_editorial_header(draw, badge: str, cursor_y: int, margin_x: int = 78):
     """Dibuja la pastilla terracota y la línea acento corta arriba del bloque de texto."""
-    # Línea acento terracota (de abajo hacia arriba)
     line_y = cursor_y - 36
     draw.rectangle([(margin_x, line_y), (margin_x + 96, line_y + 8)], fill=TERRACOTA)
 
-    # Pastilla terracota
     f_badge = load_font(28, serif=False, bold=True)
     badge_text = badge.upper().strip()
     bbox = draw.textbbox((0, 0), badge_text, font=f_badge)
@@ -179,7 +200,7 @@ def make_slides(content: dict):
     f_cta_big = load_font(68, serif=True, bold=True)
     f_url = load_font(44, serif=False, bold=True)
 
-    # --- Slide 1 (0-3s): Portada editorial exacta a los posts ---
+    # --- Slide 1 (0-3s): Portada editorial ---
     s1 = apply_editorial_gradient(bg, start_ratio=0.40, max_alpha=230)
     d1 = ImageDraw.Draw(s1)
     draw_footer(d1, handle, cta, margin_x)
@@ -194,7 +215,7 @@ def make_slides(content: dict):
     p1 = os.path.join(OUT_DIR, "slide1.png")
     s1.convert("RGB").save(p1)
 
-    # --- Slide 2 (3-9s): Detalle real del contenido (subtítulo / bullets) ---
+    # --- Slide 2 (3-9s): Detalle real del contenido ---
     s2 = apply_editorial_gradient(bg, start_ratio=0.30, max_alpha=240)
     d2 = ImageDraw.Draw(s2)
     draw_footer(d2, handle, cta, margin_x)
@@ -204,7 +225,7 @@ def make_slides(content: dict):
     if bullets:
         for b in bullets[:3]:
             detail_lines.extend(wrap_text(d2, f"• {b}", f_sub, max_w)[:2])
-            detail_lines.append("")  # separador
+            detail_lines.append("")
     elif subtitle:
         detail_lines = wrap_text(d2, subtitle, f_sub, max_w)[:5]
 
@@ -215,11 +236,11 @@ def make_slides(content: dict):
         y -= 56
         draw_shadowed_text(d2, (margin_x, y), line, f_sub, (241, 245, 249, 250), offset=(2, 2))
 
-    # Mini título arriba del detalle
     y -= 26
-    for line in reversed(wrap_text(d2, title, load_font(52, serif=True, bold=True), max_w)[:2]):
+    f_mini_title = load_font(52, serif=True, bold=True)
+    for line in reversed(wrap_text(d2, title, f_mini_title, max_w)[:2]):
         y -= 68
-        draw_shadowed_text(d2, (margin_x, y), line, load_font(52, serif=True, bold=True))
+        draw_shadowed_text(d2, (margin_x, y), line, f_mini_title)
     draw_editorial_header(d2, badge, y, margin_x)
 
     p2 = os.path.join(OUT_DIR, "slide2.png")
@@ -284,39 +305,45 @@ def render_mp4(p1: str, p2: str, p3: str) -> str:
     return out_mp4
 
 
-def upload_video(mp4_path: str, mode: str) -> str:
+def upload_video(mp4_path: str, content: dict) -> str:
+    mode = content.get("mode", REEL_MODE)
     slug = re.sub(r"[^a-z0-9]+", "-", f"dm-{mode}".lower()).strip("-")
+
     with open(mp4_path, "rb") as f:
         r = requests.post(
             f"{SITE_URL}/api/reel-upload",
-            headers={"X-Reel-Token": REEL_API_TOKEN},
-            data={"slug": slug},
+            headers=DEFAULT_HEADERS,
+            data={
+                "slug": slug,
+                "mode": mode,
+                "title": content.get("title", "Reel — Datos Matrimonios"),
+                "caption": content.get("caption", ""),
+            },
             files={"video": ("reel.mp4", f, "video/mp4")},
             timeout=90,
         )
-    r.raise_for_status()
-    data = r.json()
+
+    if not r.ok:
+        raise RuntimeError(
+            f"POST /api/reel-upload falló (HTTP {r.status_code}). "
+            f"Respuesta: {r.text[:400]!r}"
+        )
+
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(
+            f"POST /api/reel-upload no devolvió JSON válido (HTTP {r.status_code}). "
+            f"Respuesta: {r.text[:400]!r}"
+        )
+
     if not data.get("ok"):
         raise RuntimeError(f"Upload failed: {data}")
+
+    if data.get("scheduled_at"):
+        print("Programado en cola para:", data["scheduled_at"])
+
     return data["video_url"]
-
-
-def trigger_make(video_url: str, content: dict):
-    if not MAKE_REEL_WEBHOOK_URL:
-        print("MAKE_REEL_WEBHOOK_URL not set; skipping Make webhook.")
-        print("Generated video URL:", video_url)
-        return
-    payload = {
-        "site": "datosmatrimonios.cl",
-        "media_type": "reel",
-        "mode": content.get("mode", REEL_MODE),
-        "video_url": video_url,
-        "caption": content["caption"],
-        "title": content["title"],
-    }
-    r = requests.post(MAKE_REEL_WEBHOOK_URL, json=payload, timeout=30)
-    r.raise_for_status()
-    print("Make webhook triggered:", r.status_code)
 
 
 def main():
@@ -324,9 +351,8 @@ def main():
     print(f"Building editorial Reel for mode={content.get('mode')} | title={content.get('title')}")
     p1, p2, p3 = make_slides(content)
     mp4 = render_mp4(p1, p2, p3)
-    video_url = upload_video(mp4, content.get("mode", REEL_MODE))
-    print("Uploaded:", video_url)
-    trigger_make(video_url, content)
+    video_url = upload_video(mp4, content)
+    print("Queued in Laravel:", video_url)
 
 
 if __name__ == "__main__":
