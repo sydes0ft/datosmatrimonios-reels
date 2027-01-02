@@ -1,10 +1,11 @@
+import io
 import os
 import re
 import subprocess
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-SITE_URL = "https://datosmatrimonios.cl"
+SITE_URL = os.environ.get("SITE_URL", "https://datosmatrimonios.cl").rstrip("/")
 REEL_API_TOKEN = os.environ["REEL_API_TOKEN"]
 MAKE_REEL_WEBHOOK_URL = os.environ.get("MAKE_REEL_WEBHOOK_URL", "").strip()
 REEL_MODE = os.environ.get("REEL_MODE", "planner").strip() or "planner"
@@ -14,104 +15,98 @@ W, H = 1080, 1920
 OUT_DIR = "build_reel"
 os.makedirs(OUT_DIR, exist_ok=True)
 
+TERRACOTA = (200, 138, 101, 255)  # #C88A65
 
-def load_font(size: int, bold: bool = True):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
+
+def load_font(size: int, serif: bool = False, bold: bool = True):
+    if serif:
+        candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+        ]
+    else:
+        candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
     for path in candidates:
         if os.path.exists(path):
             return ImageFont.truetype(path, size)
     return ImageFont.load_default()
 
 
-def get_content(mode: str) -> dict:
-    texts = {
-        "planner": {
-            "badge": "PLANIFICADOR DE BODAS",
-            "title": "Organiza tu matrimonio sin estrés",
-            "subtitle": "Checklist • Presupuesto • Invitados • Timeline",
-            "cta": "Empieza gratis hoy",
-            "url_text": "datosmatrimonios.cl",
-            "caption": (
-                "Organiza tu matrimonio sin estrés 💍✨\n\n"
-                "Checklist • Presupuesto • Invitados • Timeline\n"
-                "👉 Empieza gratis en datosmatrimonios.cl\n\n"
-                "#MatrimoniosChile #BodasChile #DatosMatrimonios"
-            ),
-        },
-        "blog": {
-            "badge": "GUÍA PARA PAREJAS",
-            "title": "3 errores al planificar tu boda",
-            "subtitle": "Consejos reales para novios en Chile",
-            "cta": "Lee la guía completa",
-            "url_text": "datosmatrimonios.cl/blog",
-            "caption": (
-                "3 errores comunes al planificar tu boda 💒\n\n"
-                "Evítalos con nuestras guías reales para parejas en Chile.\n"
-                "👉 Lee más en datosmatrimonios.cl/blog\n\n"
-                "#MatrimoniosChile #BodasChile #DatosMatrimonios"
-            ),
-        },
-        "commerce": {
-            "badge": "PROVEEDORES VERIFICADOS",
-            "title": "Encuentra proveedores para tu boda",
-            "subtitle": "Fotografía, banquetería, locales y más",
-            "cta": "Explora opciones aquí",
-            "url_text": "datosmatrimonios.cl",
-            "caption": (
-                "Encuentra los mejores proveedores para tu matrimonio en Chile 📸🥂\n\n"
-                "Fotografía, banquetería, locales y más en un solo lugar.\n"
-                "👉 Explora en datosmatrimonios.cl\n\n"
-                "#MatrimoniosChile #BodasChile #DatosMatrimonios"
-            ),
-        },
+def fetch_content_from_site(mode: str) -> dict:
+    """Obtiene contenido real (blog, commerce o planner) + imagen limpia desde Laravel."""
+    fallback = {
+        "mode": mode,
+        "badge": "GUÍA DE BODA" if mode == "blog" else ("PROVEEDORES" if mode == "commerce" else "PLANNER DE BODAS"),
+        "title": "Organiza tu matrimonio paso a paso",
+        "subtitle": "Checklist, presupuesto, invitados y proveedores en un solo lugar.",
+        "bullets": [],
+        "cta": "Planner gratis →",
+        "url_text": "datosmatrimonios.cl",
+        "handle": HANDLE,
+        "image_url": "",
+        "caption": (
+            "Organiza tu matrimonio paso a paso 💍✨\n\n"
+            "👉 Empieza gratis en datosmatrimonios.cl\n\n"
+            "#MatrimoniosChile #BodasChile #DatosMatrimonios"
+        ),
     }
-    return texts.get(mode, texts["planner"])
+
+    try:
+        r = requests.get(
+            f"{SITE_URL}/api/reel-content",
+            params={"mode": mode},
+            headers={"X-Reel-Token": REEL_API_TOKEN, "Accept": "application/json"},
+            timeout=25,
+        )
+        if r.ok:
+            data = r.json()
+            if isinstance(data, dict) and data.get("title"):
+                return {**fallback, **data}
+        print(f"Aviso: /api/reel-content respondió HTTP {r.status_code}, usando respaldo.")
+    except Exception as e:
+        print(f"Aviso: no se pudo consultar /api/reel-content ({e}), usando respaldo.")
+
+    return fallback
 
 
-def build_background() -> Image.Image:
-    # Fondo elegante en gradiente azul marino a azul profundo
-    bg = Image.new("RGB", (W, H), (11, 61, 110))
+def load_background_image(image_url: str) -> Image.Image:
+    """Descarga la foto de fondo real y la recorta a 1080x1920 sin deformar."""
+    if image_url:
+        try:
+            r = requests.get(image_url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+            if r.ok:
+                img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                return ImageOps.fit(img, (W, H), method=Image.Resampling.LANCZOS)
+        except Exception as e:
+            print(f"Aviso: no se pudo bajar image_url ({e}).")
+
+    # Respaldo minimalista si falla la descarga de foto
+    bg = Image.new("RGB", (W, H), (24, 24, 28))
     d = ImageDraw.Draw(bg)
     for y in range(H):
         t = y / H
-        color = (
-            int(11 + (7 - 11) * t),
-            int(61 + (26 - 61) * t),
-            int(110 + (48 - 110) * t),
-        )
-        d.line([(0, y), (W, y)], fill=color)
+        d.line([(0, y), (W, y)], fill=(int(28 - 12 * t), int(28 - 12 * t), int(34 - 14 * t)))
     return bg
 
 
-def apply_dark_overlay(bg: Image.Image, alpha: int = 120) -> Image.Image:
+def apply_editorial_gradient(bg: Image.Image, start_ratio: float = 0.40, max_alpha: int = 230) -> Image.Image:
+    """Mismo degradado inferior de los posts: nítido arriba, oscuro suave abajo."""
     base = bg.convert("RGBA")
-    overlay = Image.new("RGBA", (W, H), (7, 26, 48, alpha))
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(overlay)
+    start_y = int(H * start_ratio)
+    for y in range(start_y, H):
+        t = (y - start_y) / (H - start_y)
+        alpha = int(max_alpha * (t ** 1.35))
+        d.line([(0, y), (W, y)], fill=(12, 12, 16, alpha))
     return Image.alpha_composite(base, overlay)
 
 
-def draw_centered(draw: ImageDraw.ImageDraw, text: str, y: int, font, fill=(255, 255, 255)):
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    draw.text(((W - tw) / 2, y), text, font=font, fill=fill)
-
-
-def draw_pill(draw: ImageDraw.ImageDraw, text: str, y: int, font, bg_color, text_color=(255, 255, 255), pad_x=42, pad_y=20):
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    x1 = (W - tw) / 2 - pad_x
-    x2 = (W + tw) / 2 + pad_x
-    y1 = y
-    y2 = y + th + pad_y * 2
-    draw.rounded_rectangle([x1, y1, x2, y2], radius=45, fill=bg_color)
-    draw.text(((W - tw) / 2, y1 + pad_y - bbox[1]), text, font=font, fill=text_color)
-
-
 def wrap_text(draw, text: str, font, max_w: int):
-    words = text.split()
+    words = (text or "").split()
     lines, cur = [], ""
     for w in words:
         test = (cur + " " + w).strip()
@@ -127,67 +122,122 @@ def wrap_text(draw, text: str, font, max_w: int):
     return lines
 
 
+def draw_shadowed_text(draw, xy, text: str, font, fill=(255, 255, 255, 255), offset=(3, 3)):
+    x, y = xy
+    draw.text((x + offset[0], y + offset[1]), text, font=font, fill=(0, 0, 0, 165))
+    draw.text((x, y), text, font=font, fill=fill)
+
+
+def draw_footer(draw, handle: str, cta: str, margin_x: int = 78):
+    footer_y = H - 180  # zona segura de Instagram Reels
+    f_footer = load_font(32, serif=False, bold=True)
+    draw.line([(margin_x, footer_y), (W - margin_x, footer_y)], fill=(255, 255, 255, 110), width=2)
+    draw_shadowed_text(draw, (margin_x, footer_y + 26), handle, f_footer, (255, 255, 255, 240), offset=(2, 2))
+    cta_bbox = draw.textbbox((0, 0), cta, font=f_footer)
+    cta_w = cta_bbox[2] - cta_bbox[0]
+    draw_shadowed_text(draw, (W - margin_x - cta_w, footer_y + 26), cta, f_footer, (255, 255, 255, 240), offset=(2, 2))
+
+
+def draw_editorial_header(draw, badge: str, cursor_y: int, margin_x: int = 78):
+    """Dibuja la pastilla terracota y la línea acento corta arriba del bloque de texto."""
+    # Línea acento terracota (de abajo hacia arriba)
+    line_y = cursor_y - 36
+    draw.rectangle([(margin_x, line_y), (margin_x + 96, line_y + 8)], fill=TERRACOTA)
+
+    # Pastilla terracota
+    f_badge = load_font(28, serif=False, bold=True)
+    badge_text = badge.upper().strip()
+    bbox = draw.textbbox((0, 0), badge_text, font=f_badge)
+    bw = bbox[2] - bbox[0]
+    bh = bbox[3] - bbox[1]
+    pad_x, pad_y = 28, 16
+    pill_h = bh + pad_y * 2
+    pill_y = line_y - pill_h - 24
+    draw.rounded_rectangle(
+        [(margin_x, pill_y), (margin_x + bw + pad_x * 2, pill_y + pill_h)],
+        radius=pill_h // 2,
+        fill=TERRACOTA,
+    )
+    draw.text((margin_x + pad_x, pill_y + pad_y - bbox[1]), badge_text, font=f_badge, fill=(255, 255, 255, 255))
+
+
 def make_slides(content: dict):
-    bg = build_background()
+    bg = load_background_image(content.get("image_url", ""))
+    handle = content.get("handle") or HANDLE
+    cta = content.get("cta") or "Planner gratis →"
+    badge = content.get("badge") or "GUÍA DE BODA"
+    title = content.get("title", "")
+    subtitle = content.get("subtitle", "")
+    bullets = content.get("bullets") or []
+    url_text = content.get("url_text") or "datosmatrimonios.cl"
 
-    f_badge = load_font(38, bold=True)
-    f_brand = load_font(42, bold=True)
-    f_hook = load_font(84, bold=True)
-    f_sub = load_font(46, bold=False)
-    f_cta = load_font(76, bold=True)
-    f_url = load_font(56, bold=True)
+    margin_x = 78
+    max_w = W - margin_x * 2
 
-    gold = (200, 138, 101, 255)
-    blue_btn = (13, 110, 253, 255)
+    f_title = load_font(74, serif=True, bold=True)
+    f_sub = load_font(40, serif=False, bold=False)
+    f_cta_big = load_font(68, serif=True, bold=True)
+    f_url = load_font(44, serif=False, bold=True)
 
-    # Slide 1: Hook (0-3s)
-    s1 = apply_dark_overlay(bg, alpha=110)
+    # --- Slide 1 (0-3s): Portada editorial exacta a los posts ---
+    s1 = apply_editorial_gradient(bg, start_ratio=0.40, max_alpha=230)
     d1 = ImageDraw.Draw(s1)
-    d1.rectangle([60, 120, W - 60, H - 120], outline=gold, width=4)
-    draw_centered(d1, "DATOSMATRIMONIOS.CL", 180, f_brand, (226, 232, 240))
-    draw_pill(d1, content["badge"], 560, f_badge, gold)
-    y = 750
-    for line in wrap_text(d1, content["title"], f_hook, W - 180):
-        draw_centered(d1, line, y, f_hook, (255, 255, 255))
-        y += 108
-    draw_centered(d1, HANDLE, 1580, f_badge, (203, 213, 225))
+    draw_footer(d1, handle, cta, margin_x)
+
+    y = H - 255
+    title_lines = wrap_text(d1, title, f_title, max_w)[:4]
+    for line in reversed(title_lines):
+        y -= 92
+        draw_shadowed_text(d1, (margin_x, y), line, f_title)
+    draw_editorial_header(d1, badge, y, margin_x)
+
     p1 = os.path.join(OUT_DIR, "slide1.png")
     s1.convert("RGB").save(p1)
 
-    # Slide 2: Detalle (3-9s)
-    s2 = apply_dark_overlay(bg, alpha=130)
+    # --- Slide 2 (3-9s): Detalle real del contenido (subtítulo / bullets) ---
+    s2 = apply_editorial_gradient(bg, start_ratio=0.30, max_alpha=240)
     d2 = ImageDraw.Draw(s2)
-    draw_centered(d2, "DATOSMATRIMONIOS.CL", 170, f_brand, (226, 232, 240))
-    d2.rounded_rectangle([72, 420, W - 72, 1460], radius=48, fill=(10, 32, 58, 225), outline=gold, width=4)
-    draw_pill(d2, content["badge"], 500, f_badge, gold)
+    draw_footer(d2, handle, cta, margin_x)
 
-    y = 660
-    for line in wrap_text(d2, content["title"], f_hook, W - 220):
-        draw_centered(d2, line, y, f_hook, (255, 255, 255))
-        y += 104
+    y = H - 260
+    detail_lines = []
+    if bullets:
+        for b in bullets[:3]:
+            detail_lines.extend(wrap_text(d2, f"• {b}", f_sub, max_w)[:2])
+            detail_lines.append("")  # separador
+    elif subtitle:
+        detail_lines = wrap_text(d2, subtitle, f_sub, max_w)[:5]
 
-    d2.line([(170, y + 60), (W - 170, y + 60)], fill=(255, 255, 255, 80), width=3)
-    y += 120
-    for line in wrap_text(d2, content["subtitle"], f_sub, W - 240):
-        draw_centered(d2, line, y, f_sub, (226, 232, 240))
-        y += 66
+    for line in reversed(detail_lines):
+        if line == "":
+            y -= 20
+            continue
+        y -= 56
+        draw_shadowed_text(d2, (margin_x, y), line, f_sub, (241, 245, 249, 250), offset=(2, 2))
 
-    draw_pill(d2, content["cta"].upper(), 1260, f_badge, blue_btn, pad_x=52, pad_y=24)
-    draw_centered(d2, HANDLE, 1580, f_badge, (203, 213, 225))
+    # Mini título arriba del detalle
+    y -= 26
+    for line in reversed(wrap_text(d2, title, load_font(52, serif=True, bold=True), max_w)[:2]):
+        y -= 68
+        draw_shadowed_text(d2, (margin_x, y), line, load_font(52, serif=True, bold=True))
+    draw_editorial_header(d2, badge, y, margin_x)
+
     p2 = os.path.join(OUT_DIR, "slide2.png")
     s2.convert("RGB").save(p2)
 
-    # Slide 3: CTA (9-12s)
-    s3 = apply_dark_overlay(bg, alpha=150)
+    # --- Slide 3 (9-12s): Cierre limpio con CTA y URL ---
+    s3 = apply_editorial_gradient(bg, start_ratio=0.32, max_alpha=242)
     d3 = ImageDraw.Draw(s3)
-    d3.rectangle([60, 120, W - 60, H - 120], outline=gold, width=4)
-    draw_centered(d3, "DATOSMATRIMONIOS.CL", 180, f_brand, (226, 232, 240))
-    draw_centered(d3, "¿Preparando", 620, f_cta, (255, 255, 255))
-    draw_centered(d3, "tu matrimonio?", 720, f_cta, (255, 255, 255))
-    draw_pill(d3, "LINK EN LA BIO", 940, f_badge, blue_btn, pad_x=56, pad_y=26)
-    draw_centered(d3, content["url_text"], 1140, f_url, (253, 230, 138))
-    draw_centered(d3, "Guarda este Reel para tu boda", 1320, f_sub, (226, 232, 240))
-    draw_centered(d3, HANDLE, 1580, f_badge, (203, 213, 225))
+    draw_footer(d3, handle, cta, margin_x)
+
+    y = H - 300
+    draw_shadowed_text(d3, (margin_x, y), url_text, f_url, (245, 208, 178, 255), offset=(2, 2))
+    y -= 95
+    for line in reversed(wrap_text(d3, "Guarda este Reel y planifica gratis en", f_cta_big, max_w)[:3]):
+        y -= 86
+        draw_shadowed_text(d3, (margin_x, y), line, f_cta_big)
+    draw_editorial_header(d3, "LINK EN LA BIO", y, margin_x)
+
     p3 = os.path.join(OUT_DIR, "slide3.png")
     s3.convert("RGB").save(p3)
 
@@ -259,7 +309,7 @@ def trigger_make(video_url: str, content: dict):
     payload = {
         "site": "datosmatrimonios.cl",
         "media_type": "reel",
-        "mode": REEL_MODE,
+        "mode": content.get("mode", REEL_MODE),
         "video_url": video_url,
         "caption": content["caption"],
         "title": content["title"],
@@ -270,11 +320,11 @@ def trigger_make(video_url: str, content: dict):
 
 
 def main():
-    content = get_content(REEL_MODE)
-    print(f"Building Reel for mode: {REEL_MODE}")
+    content = fetch_content_from_site(REEL_MODE)
+    print(f"Building editorial Reel for mode={content.get('mode')} | title={content.get('title')}")
     p1, p2, p3 = make_slides(content)
     mp4 = render_mp4(p1, p2, p3)
-    video_url = upload_video(mp4, REEL_MODE)
+    video_url = upload_video(mp4, content.get("mode", REEL_MODE))
     print("Uploaded:", video_url)
     trigger_make(video_url, content)
 
