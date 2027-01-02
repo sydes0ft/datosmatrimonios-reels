@@ -1,29 +1,34 @@
+import base64
 import io
+import json
 import os
+import random
 import re
 import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-SITE_URL = os.environ.get("SITE_URL", "https://datosmatrimonios.cl").rstrip("/")
-REEL_API_TOKEN = os.environ["REEL_API_TOKEN"]
 REEL_MODE = os.environ.get("REEL_MODE", "planner").strip() or "planner"
+PAYLOAD_B64 = os.environ.get("PAYLOAD_B64", "").strip()
+UNSPLASH_ACCESS_KEY = os.environ.get("UNSPLASH_ACCESS_KEY", "").strip()
+MAKE_REEL_WEBHOOK_URL = os.environ.get("MAKE_REEL_WEBHOOK_URL", "").strip()
+VIDEO_URL = os.environ.get("VIDEO_URL", "").strip()
 HANDLE = os.environ.get("HANDLE", "@datosmatrimonios.cl").strip() or "@datosmatrimonios.cl"
 
 W, H = 1080, 1920
 OUT_DIR = "build_reel"
+META_PATH = os.path.join(OUT_DIR, "meta.json")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 TERRACOTA = (200, 138, 101, 255)  # #C88A65
 
-DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
+HTTP_HEADERS = {
+    "User-Agent": "DatosMatrimonios-ReelBot/1.0 (+https://datosmatrimonios.cl)",
     "Accept": "application/json",
-    "X-Reel-Token": REEL_API_TOKEN,
 }
 
 
@@ -44,69 +49,121 @@ def load_font(size: int, serif: bool = False, bold: bool = True):
     return ImageFont.load_default()
 
 
-def fetch_content_from_site(mode: str) -> dict:
-    """Obtiene contenido real (blog, commerce o planner) + imagen limpia desde Laravel."""
-    fallback = {
-        "mode": mode,
-        "badge": "GUÍA DE BODA" if mode == "blog" else ("PROVEEDORES" if mode == "commerce" else "PLANNER DE BODAS"),
-        "title": "Organiza tu matrimonio paso a paso",
-        "subtitle": "Checklist, presupuesto, invitados y proveedores en un solo lugar.",
-        "bullets": [],
-        "cta": "Planner gratis →",
-        "url_text": "datosmatrimonios.cl",
-        "handle": HANDLE,
-        "image_url": "",
-        "caption": (
-            "Organiza tu matrimonio paso a paso 💍✨\n\n"
-            "👉 Empieza gratis en datosmatrimonios.cl\n\n"
-            "#MatrimoniosChile #BodasChile #DatosMatrimonios"
-        ),
+def fetch_unsplash_fallback(mode: str) -> str:
+    """Respaldo directo a Unsplash si PAYLOAD_B64 no trae image_url."""
+    if not UNSPLASH_ACCESS_KEY:
+        return ""
+
+    queries = {
+        "planner": [
+            "wedding planning notebook rings minimalist",
+            "bride groom hands wedding bouquet aesthetic",
+            "minimalist wedding stationery flatlay",
+        ],
+        "commerce": [
+            "luxury wedding venue decor editorial",
+            "elegant wedding reception table aesthetic",
+        ],
+        "blog": [
+            "minimalist elegant wedding ceremony editorial",
+            "romantic wedding couple portrait outdoor",
+        ],
     }
+    query = random.choice(queries.get(mode, queries["planner"]))
 
     try:
         r = requests.get(
-            f"{SITE_URL}/api/reel-content",
-            params={"mode": mode},
-            headers=DEFAULT_HEADERS,
-            timeout=25,
+            "https://api.unsplash.com/search/photos",
+            headers={
+                "Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}",
+                "Accept-Version": "v1",
+            },
+            params={
+                "query": query,
+                "orientation": "portrait",
+                "content_filter": "high",
+                "per_page": 12,
+            },
+            timeout=15,
         )
         if r.ok:
-            try:
-                data = r.json()
-                if isinstance(data, dict) and data.get("title"):
-                    return {**fallback, **data}
-            except ValueError:
-                print(
-                    f"Aviso: /api/reel-content no devolvió JSON (HTTP {r.status_code}). "
-                    f"Inicio respuesta: {r.text[:250]!r}"
-                )
+            results = r.json().get("results", [])
+            valid = [x["urls"]["regular"] for x in results if x.get("urls", {}).get("regular")]
+            if valid:
+                return random.choice(valid)
         else:
-            print(
-                f"Aviso: /api/reel-content respondió HTTP {r.status_code}. "
-                f"Inicio respuesta: {r.text[:250]!r}"
-            )
+            print(f"Aviso: Unsplash fallback respondio HTTP {r.status_code}.")
     except Exception as e:
-        print(f"Aviso: no se pudo consultar /api/reel-content ({e}), usando respaldo.")
+        print(f"Aviso: fallback Unsplash fallo ({e}).")
+    return ""
 
-    return fallback
+
+def get_content(mode: str) -> dict:
+    """Lee el contenido real enviado por Laravel en PAYLOAD_B64 (cero llamadas entrantes al hosting)."""
+    fallback = {
+        "mode": mode if mode in ("planner", "blog", "commerce") else "planner",
+        "badge": "GUÍA DE BODA" if mode == "blog" else ("PROVEEDOR DESTACADO" if mode == "commerce" else "PLANNER DE BODAS"),
+        "title": "Organiza tu matrimonio paso a paso",
+        "subtitle": "Checklist, presupuesto, invitados y proveedores en un solo lugar.",
+        "bullets": [
+            "Controla tu presupuesto en tiempo real",
+            "Organiza tu lista de invitados y mesas",
+            "Arma el timeline completo del día D",
+        ] if mode == "planner" else [],
+        "cta": "Planner gratis →",
+        "url_text": "datosmatrimonios.cl",
+        "cta_url": "https://datosmatrimonios.cl/planner-landing",
+        "handle": HANDLE,
+        "image_url": "",
+        "hashtags": "#MatrimoniosChile #BodasChile #DatosMatrimonios",
+        "caption": (
+            "Organiza tu matrimonio paso a paso 💍✨\n\n"
+            "👉 Empieza gratis en datosmatrimonios.cl/planner-landing\n\n"
+            "#MatrimoniosChile #BodasChile #DatosMatrimonios"
+        ),
+        "slug": f"dm-{mode}",
+    }
+
+    content = dict(fallback)
+    if PAYLOAD_B64:
+        try:
+            raw = base64.b64decode(PAYLOAD_B64).decode("utf-8")
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if v is not None and v != "":
+                        content[k] = v
+                print("Contenido real cargado desde PAYLOAD_B64.")
+        except Exception as e:
+            print(f"Aviso: PAYLOAD_B64 invalido ({e}), usando respaldo.")
+    else:
+        print("Aviso: PAYLOAD_B64 vacio, usando texto de respaldo.")
+
+    if not content.get("image_url"):
+        unsplash_url = fetch_unsplash_fallback(content.get("mode", "planner"))
+        if unsplash_url:
+            content["image_url"] = unsplash_url
+            print("Foto vertical obtenida desde Unsplash fallback en GitHub.")
+        else:
+            print("Aviso: sin image_url ni UNSPLASH_ACCESS_KEY; se usara fondo oscuro editorial.")
+
+    return content
 
 
 def load_background_image(image_url: str) -> Image.Image:
-    """Descarga la foto de fondo real y la recorta a 1080x1920 sin deformar."""
+    """Descarga la foto vertical (Unsplash) y la recorta a 1080x1920 sin deformar."""
     if image_url:
-        try:
-            r = requests.get(
-                image_url,
-                timeout=25,
-                headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]},
-            )
-            if r.ok:
-                img = Image.open(io.BytesIO(r.content)).convert("RGB")
-                return ImageOps.fit(img, (W, H), method=Image.Resampling.LANCZOS)
-        except Exception as e:
-            print(f"Aviso: no se pudo bajar image_url ({e}).")
+        for attempt in range(2):
+            try:
+                r = requests.get(image_url, timeout=25, headers=HTTP_HEADERS)
+                if r.ok:
+                    img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                    return ImageOps.fit(img, (W, H), method=Image.Resampling.LANCZOS)
+                print(f"Aviso: image_url respondio HTTP {r.status_code} (intento {attempt + 1}).")
+            except Exception as e:
+                print(f"Aviso: no se pudo bajar image_url (intento {attempt + 1}): {e}")
+            time.sleep(2)
 
-    # Respaldo minimalista si falla la descarga de foto
     bg = Image.new("RGB", (W, H), (24, 24, 28))
     d = ImageDraw.Draw(bg)
     for y in range(H):
@@ -115,8 +172,7 @@ def load_background_image(image_url: str) -> Image.Image:
     return bg
 
 
-def apply_editorial_gradient(bg: Image.Image, start_ratio: float = 0.40, max_alpha: int = 230) -> Image.Image:
-    """Mismo degradado inferior de los posts: nítido arriba, oscuro suave abajo."""
+def apply_editorial_gradient(bg: Image.Image, start_ratio: float = 0.38, max_alpha: int = 232) -> Image.Image:
     base = bg.convert("RGBA")
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
@@ -152,7 +208,8 @@ def draw_shadowed_text(draw, xy, text: str, font, fill=(255, 255, 255, 255), off
 
 
 def draw_footer(draw, handle: str, cta: str, margin_x: int = 78):
-    footer_y = H - 180  # zona segura de Instagram Reels
+    # Zona segura elevada para no chocar con controles ni descripcion inferior de Reels
+    footer_y = H - 290
     f_footer = load_font(32, serif=False, bold=True)
     draw.line([(margin_x, footer_y), (W - margin_x, footer_y)], fill=(255, 255, 255, 110), width=2)
     draw_shadowed_text(draw, (margin_x, footer_y + 26), handle, f_footer, (255, 255, 255, 240), offset=(2, 2))
@@ -162,7 +219,6 @@ def draw_footer(draw, handle: str, cta: str, margin_x: int = 78):
 
 
 def draw_editorial_header(draw, badge: str, cursor_y: int, margin_x: int = 78):
-    """Dibuja la pastilla terracota y la línea acento corta arriba del bloque de texto."""
     line_y = cursor_y - 36
     draw.rectangle([(margin_x, line_y), (margin_x + 96, line_y + 8)], fill=TERRACOTA)
 
@@ -201,11 +257,11 @@ def make_slides(content: dict):
     f_url = load_font(44, serif=False, bold=True)
 
     # --- Slide 1 (0-3s): Portada editorial ---
-    s1 = apply_editorial_gradient(bg, start_ratio=0.40, max_alpha=230)
+    s1 = apply_editorial_gradient(bg, start_ratio=0.38, max_alpha=232)
     d1 = ImageDraw.Draw(s1)
     draw_footer(d1, handle, cta, margin_x)
 
-    y = H - 255
+    y = H - 365
     title_lines = wrap_text(d1, title, f_title, max_w)[:4]
     for line in reversed(title_lines):
         y -= 92
@@ -216,11 +272,11 @@ def make_slides(content: dict):
     s1.convert("RGB").save(p1)
 
     # --- Slide 2 (3-9s): Detalle real del contenido ---
-    s2 = apply_editorial_gradient(bg, start_ratio=0.30, max_alpha=240)
+    s2 = apply_editorial_gradient(bg, start_ratio=0.28, max_alpha=240)
     d2 = ImageDraw.Draw(s2)
     draw_footer(d2, handle, cta, margin_x)
 
-    y = H - 260
+    y = H - 370
     detail_lines = []
     if bullets:
         for b in bullets[:3]:
@@ -247,11 +303,11 @@ def make_slides(content: dict):
     s2.convert("RGB").save(p2)
 
     # --- Slide 3 (9-12s): Cierre limpio con CTA y URL ---
-    s3 = apply_editorial_gradient(bg, start_ratio=0.32, max_alpha=242)
+    s3 = apply_editorial_gradient(bg, start_ratio=0.30, max_alpha=242)
     d3 = ImageDraw.Draw(s3)
     draw_footer(d3, handle, cta, margin_x)
 
-    y = H - 300
+    y = H - 410
     draw_shadowed_text(d3, (margin_x, y), url_text, f_url, (245, 208, 178, 255), offset=(2, 2))
     y -= 95
     for line in reversed(wrap_text(d3, "Guarda este Reel y planifica gratis en", f_cta_big, max_w)[:3]):
@@ -265,8 +321,8 @@ def make_slides(content: dict):
     return p1, p2, p3
 
 
-def render_mp4(p1: str, p2: str, p3: str) -> str:
-    out_mp4 = os.path.join(OUT_DIR, "reel.mp4")
+def render_mp4(p1: str, p2: str, p3: str, mp4_filename: str) -> str:
+    out_mp4 = os.path.join(OUT_DIR, mp4_filename)
     has_music = os.path.exists("musica.mp3")
 
     cmd = [
@@ -305,55 +361,112 @@ def render_mp4(p1: str, p2: str, p3: str) -> str:
     return out_mp4
 
 
-def upload_video(mp4_path: str, content: dict) -> str:
+def cmd_render():
+    content = get_content(REEL_MODE)
     mode = content.get("mode", REEL_MODE)
-    slug = re.sub(r"[^a-z0-9]+", "-", f"dm-{mode}".lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", str(content.get("slug") or f"dm-{mode}").lower()).strip("-") or "dm-reel"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    # Timestamp al inicio para poder ordenar/limpiar los MP4 mas antiguos de forma fiable en gh-pages
+    mp4_filename = f"{stamp}-{slug}.mp4"
 
-    with open(mp4_path, "rb") as f:
-        r = requests.post(
-            f"{SITE_URL}/api/reel-upload",
-            headers=DEFAULT_HEADERS,
-            data={
-                "slug": slug,
-                "mode": mode,
-                "title": content.get("title", "Reel — Datos Matrimonios"),
-                "caption": content.get("caption", ""),
-            },
-            files={"video": ("reel.mp4", f, "video/mp4")},
-            timeout=90,
-        )
+    print(f"Building editorial Reel for mode={mode} | title={content.get('title')}")
+    p1, p2, p3 = make_slides(content)
+    out_mp4 = render_mp4(p1, p2, p3, mp4_filename)
+    size_kb = os.path.getsize(out_mp4) // 1024
+    print(f"Rendered MP4: {out_mp4} ({size_kb} KB)")
 
+    meta = {
+        "mp4_filename": mp4_filename,
+        "mode": mode,
+        "slug": slug,
+        "title": str(content.get("title") or "Reel — Datos Matrimonios"),
+        "caption": str(content.get("caption") or content.get("title") or ""),
+        "hashtags": str(content.get("hashtags") or "#MatrimoniosChile #BodasChile #DatosMatrimonios"),
+        "cta_url": str(content.get("cta_url") or "https://datosmatrimonios.cl/planner-landing"),
+        "image_url": str(content.get("image_url") or ""),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with open(META_PATH, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=2)
+
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if github_output:
+        with open(github_output, "a", encoding="utf-8") as fh:
+            fh.write(f"mp4_filename={mp4_filename}\n")
+
+
+def wait_for_pages_url(url: str, max_attempts: int = 36, delay_seconds: int = 6) -> None:
+    """Espera a que GitHub Pages publique el MP4 antes de enviar la URL a Make.com."""
+    print(f"Esperando disponibilidad publica en GitHub Pages: {url}")
+    for attempt in range(1, max_attempts + 1):
+        try:
+            r = requests.head(url, timeout=15, allow_redirects=True)
+            if r.status_code == 405:
+                r = requests.get(url, headers={"Range": "bytes=0-1023"}, timeout=15, allow_redirects=True)
+
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if r.status_code in (200, 206) and ("video" in ctype or "mp4" in ctype or "octet-stream" in ctype):
+                print(f"OK en intento {attempt}: HTTP {r.status_code} | Content-Type: {ctype}")
+                return
+            print(f"Intento {attempt}/{max_attempts}: HTTP {r.status_code} | Content-Type: {ctype}")
+        except Exception as e:
+            print(f"Intento {attempt}/{max_attempts}: esperando ({e})")
+        time.sleep(delay_seconds)
+
+    raise RuntimeError(
+        f"GitHub Pages no publico {url} tras {max_attempts * delay_seconds}s. "
+        "Verifica Settings -> Pages (Source: Deploy from branch -> gh-pages / root) "
+        "y que el repositorio sea publico en plan gratuito."
+    )
+
+
+def cmd_notify():
+    if not VIDEO_URL:
+        raise RuntimeError("Falta variable de entorno VIDEO_URL.")
+    if not MAKE_REEL_WEBHOOK_URL:
+        raise RuntimeError("Falta secret MAKE_REEL_WEBHOOK_URL en GitHub Actions.")
+    if not os.path.exists(META_PATH):
+        raise RuntimeError(f"No se encontro {META_PATH} generado en el paso render.")
+
+    with open(META_PATH, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+
+    wait_for_pages_url(VIDEO_URL)
+
+    caption = str(meta.get("caption") or meta.get("title") or "").strip()
+    payload = {
+        "site": "datosmatrimonios.cl",
+        "media_type": "reel",
+        "mode": meta.get("mode", REEL_MODE),
+        "title": meta.get("title", "Reel — Datos Matrimonios"),
+        "caption": caption,
+        "ig_caption": caption,
+        "fb_caption": caption,
+        "hashtags": meta.get("hashtags", ""),
+        "video_url": VIDEO_URL,
+        "media_url": VIDEO_URL,
+        "cta_url": meta.get("cta_url", "https://datosmatrimonios.cl/planner-landing"),
+        "source_type": "reel",
+        "generated_at": meta.get("generated_at", datetime.now(timezone.utc).isoformat()),
+    }
+
+    r = requests.post(MAKE_REEL_WEBHOOK_URL, json=payload, timeout=30)
     if not r.ok:
-        raise RuntimeError(
-            f"POST /api/reel-upload falló (HTTP {r.status_code}). "
-            f"Respuesta: {r.text[:400]!r}"
-        )
+        raise RuntimeError(f"Make.com respondio HTTP {r.status_code}: {r.text[:300]!r}")
 
-    try:
-        data = r.json()
-    except ValueError:
-        raise RuntimeError(
-            f"POST /api/reel-upload no devolvió JSON válido (HTTP {r.status_code}). "
-            f"Respuesta: {r.text[:400]!r}"
-        )
-
-    if not data.get("ok"):
-        raise RuntimeError(f"Upload failed: {data}")
-
-    if data.get("scheduled_at"):
-        print("Programado en cola para:", data["scheduled_at"])
-
-    return data["video_url"]
+    print(f"Make.com disparado correctamente (HTTP {r.status_code}) | video_url={VIDEO_URL}")
 
 
 def main():
-    content = fetch_content_from_site(REEL_MODE)
-    print(f"Building editorial Reel for mode={content.get('mode')} | title={content.get('title')}")
-    p1, p2, p3 = make_slides(content)
-    mp4 = render_mp4(p1, p2, p3)
-    video_url = upload_video(mp4, content)
-    print("Queued in Laravel:", video_url)
+    action = sys.argv[1].strip().lower() if len(sys.argv) > 1 else "render"
+    if action == "render":
+        cmd_render()
+    elif action == "notify":
+        cmd_notify()
+    else:
+        raise SystemExit(f"Accion no reconocida: {action}. Usa 'render' o 'notify'.")
 
 
 if __name__ == "__main__":
     main()
+
