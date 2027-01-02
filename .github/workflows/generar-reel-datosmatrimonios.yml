@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: reel-gh-pages
@@ -22,6 +24,9 @@ concurrency:
 jobs:
   generar-y-publicar:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v4
@@ -46,8 +51,8 @@ jobs:
           UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
         run: python generar_reel.py render
 
-      - name: Publicar MP4 en GitHub Pages (rama gh-pages)
-        id: publish_pages
+      - name: Preparar archivos y respaldar ultimos 4 MP4 en gh-pages
+        id: prepare_pages
         env:
           MP4_FILENAME: ${{ steps.render.outputs.mp4_filename }}
           GH_REPO: ${{ github.repository }}
@@ -60,23 +65,27 @@ jobs:
           OWNER_LOWER="$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
           VIDEO_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}/${MP4_FILENAME}"
 
-          WORK_DIR="$(mktemp -d)"
+          PAGES_DIR="${GITHUB_WORKSPACE}/pages_dist"
+          rm -rf "$PAGES_DIR"
+          mkdir -p "$PAGES_DIR"
 
-          # Rescata los 4 MP4 mas recientes (orden por timestamp en el nombre) para no romper envios simultaneos
+          # Rescata los 4 MP4 mas recientes desde gh-pages para no romper descargas simultaneas
           if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
             git fetch --depth=1 origin gh-pages
-            git archive FETCH_HEAD | tar -x -C "$WORK_DIR" || true
-            find "$WORK_DIR" -maxdepth 1 -type f -name '*.mp4' -printf '%f\n' \
+            git archive FETCH_HEAD | tar -x -C "$PAGES_DIR" || true
+            find "$PAGES_DIR" -maxdepth 1 -type f -name '*.mp4' -printf '%f\n' \
               | sort -r | tail -n +5 | while IFS= read -r old_file; do
-                [ -n "$old_file" ] && rm -f "${WORK_DIR}/${old_file}"
+                [ -n "$old_file" ] && rm -f "${PAGES_DIR}/${old_file}"
               done
           fi
 
-          cp "build_reel/${MP4_FILENAME}" "${WORK_DIR}/${MP4_FILENAME}"
-          touch "${WORK_DIR}/.nojekyll"
-          printf "<!doctype html><meta charset='utf-8'><title>Reels Datos Matrimonios</title><p>Almacenamiento publico de Reels.</p>\n" > "${WORK_DIR}/index.html"
+          cp "build_reel/${MP4_FILENAME}" "${PAGES_DIR}/${MP4_FILENAME}"
+          touch "${PAGES_DIR}/.nojekyll"
+          printf "<!doctype html><meta charset='utf-8'><title>Reels Datos Matrimonios</title><p>Almacenamiento publico de Reels.</p>\n" > "${PAGES_DIR}/index.html"
 
-          # Commit huerfano (1 solo commit) para mantener el repositorio liviano
+          # Copia limpia sin .git para respaldar historial en gh-pages
+          WORK_DIR="$(mktemp -d)"
+          cp -a "${PAGES_DIR}/." "$WORK_DIR/"
           cd "$WORK_DIR"
           git init -b gh-pages
           git config user.name "github-actions[bot]"
@@ -87,10 +96,22 @@ jobs:
           git push --force origin gh-pages
 
           echo "video_url=${VIDEO_URL}" >> "$GITHUB_OUTPUT"
-          echo "URL publica en GitHub Pages: ${VIDEO_URL}"
+          echo "URL publica esperada: ${VIDEO_URL}"
+
+      - name: Configurar GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Subir artifact de GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages_dist
+
+      - name: Desplegar en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
 
       - name: Esperar propagacion y disparar Make.com
         env:
-          VIDEO_URL: ${{ steps.publish_pages.outputs.video_url }}
+          VIDEO_URL: ${{ steps.prepare_pages.outputs.video_url }}
           MAKE_REEL_WEBHOOK_URL: ${{ secrets.MAKE_REEL_WEBHOOK_URL }}
         run: python generar_reel.py notify
